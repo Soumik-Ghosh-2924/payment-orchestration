@@ -96,9 +96,39 @@ public class PaymentService {
                             @Override
                             public void afterCommit() {
 
-                                paymentStatusPollingCache.put(payment.getPaymentId(), PaymentStatus.PROCESSING);
-                                idempotencyCache.put(idempotencyKey, new CachedIdempotentRecord(payment.getPaymentId(), requestHash, response));
+                                // 1. Update payment status cache (best effort)
+                                try {
+                                    paymentStatusPollingCache.put(
+                                            payment.getPaymentId(),
+                                            PaymentStatus.PROCESSING
+                                    );
+                                } catch (RuntimeException e) {
+                                    logger.warn(
+                                            "Unable to update payment status cache for: {}",
+                                            payment.getPaymentId(),
+                                            e
+                                    );
+                                }
 
+                                // 2. Update idempotency cache (best effort)
+                                try {
+                                    idempotencyCache.put(
+                                            idempotencyKey,
+                                            new CachedIdempotentRecord(
+                                                    payment.getPaymentId(),
+                                                    requestHash,
+                                                    response
+                                            )
+                                    );
+                                } catch (RuntimeException e) {
+                                    logger.warn(
+                                            "Unable to update idempotency cache for: {}",
+                                            idempotencyKey,
+                                            e
+                                    );
+                                }
+
+                                // 3. Publish Kafka event
                                 PaymentCreationEvent event = PaymentCreationEvent.from(
                                         payment.getPaymentId(),
                                         payment.getAmount().toString(),
@@ -106,16 +136,34 @@ public class PaymentService {
                                         payment.getUserId()
                                 );
 
-                                kafkaTemplate.send(paymentCreatedTopic, payment.getPaymentId(), event)
-                                        .whenComplete((result, exception) -> {
-                                    if (exception != null) {
-                                        logger.error("Failed to publish PaymentCreated event for paymentId: {}",
-                                                payment.getPaymentId(), exception);
-                                    } else {
-                                        logger.info("PaymentCreated event published for paymentId: {} of amount: {}{}",
-                                                payment.getPaymentId(), payment.getAmount(),  payment.getCurrency());
-                                    }
-                                });
+                                try {
+                                    kafkaTemplate.send(
+                                            paymentCreatedTopic,
+                                            payment.getPaymentId(),
+                                            event
+                                    ).whenComplete((result, exception) -> {
+
+                                        if (exception != null) {
+                                            logger.error(
+                                                    "Failed to publish PaymentCreated event for paymentId: {}",
+                                                    payment.getPaymentId(),
+                                                    exception
+                                            );
+                                        } else {
+                                            logger.info(
+                                                    "PaymentCreated event published for paymentId: {}",
+                                                    payment.getPaymentId()
+                                            );
+                                        }
+                                    });
+
+                                } catch (RuntimeException e) {
+                                    logger.error(
+                                            "Kafka publish failed synchronously for paymentId: {}",
+                                            payment.getPaymentId(),
+                                            e
+                                    );
+                                }
                             }
                         }
                 );

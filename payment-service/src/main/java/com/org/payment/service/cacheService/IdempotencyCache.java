@@ -1,39 +1,105 @@
 package com.org.payment.service.cacheService;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.org.payment.model.dto.cache.CachedIdempotentRecord;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
+@Slf4j
 @Service
+@RequiredArgsConstructor
 public class IdempotencyCache {
 
-    private final Logger logger= LogManager.getLogger(IdempotencyCache.class);
+    private static final String KEY_PREFIX = "idempotency:";
 
-    private final Cache<String, CachedIdempotentRecord> cache =
-            Caffeine.newBuilder()
-                    .expireAfterWrite(15, TimeUnit.MINUTES)
-                    .maximumSize(100_000)
-                    .build();
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
+
+    @Value("${payment.cache.idempotency-ttl-seconds:86400}")
+    private long ttlSeconds;
 
     public CachedIdempotentRecord get(String key) {
-        return cache.getIfPresent(key);
+
+        try {
+            String cachedValue = redisTemplate.opsForValue()
+                    .get(KEY_PREFIX + key);
+
+            if (cachedValue == null) {
+                return null;
+            }
+
+            try {
+                return objectMapper.readValue(
+                        cachedValue,
+                        CachedIdempotentRecord.class
+                );
+            } catch (JsonProcessingException e) {
+                log.error("Invalid idempotency cache entry: {}", key, e);
+
+                try {
+                    redisTemplate.delete(KEY_PREFIX + key);
+                } catch (RuntimeException redisException) {
+                    log.warn("Unable to delete invalid Redis cache entry: {}", key);
+                }
+
+                return null;
+            }
+
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Redis operation failed. Falling back to database for idempotency key: {}",
+                    key,
+                    e
+            );
+            return null;
+        }
     }
 
     public void put(String key, CachedIdempotentRecord record) {
-        if(cache.getIfPresent(key)==null){
-            logger.info("Adding to Idempotency_Key-cache .");
-            cache.put(key, record);
-        }else {
-            logger.info("Updating to Idempotency_Key-cache .");
-            cache.put(key, record);
+
+        try {
+            String serializedRecord = objectMapper.writeValueAsString(record);
+
+            redisTemplate.opsForValue().set(
+                    KEY_PREFIX + key,
+                    serializedRecord,
+                    Duration.ofSeconds(ttlSeconds)
+            );
+
+            log.info("Idempotency record stored in Redis.");
+
+        } catch (JsonProcessingException e) {
+            log.error("Failed to serialize idempotency cache record: {}", key, e);
+            throw new IllegalStateException(
+                    "Failed to serialize idempotency cache record", e
+            );
+
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Redis operation failed. Skipping idempotency cache update for key: {}",
+                    key,
+                    e
+            );
         }
+    }
 
+    public void evict(String key) {
 
+        try {
+            redisTemplate.delete(KEY_PREFIX + key);
+
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Redis operation failed. Skipping idempotency cache eviction for key: {}",
+                    key,
+                    e
+            );
+        }
     }
 }
-
