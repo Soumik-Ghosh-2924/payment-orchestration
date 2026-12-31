@@ -47,7 +47,7 @@ public class PaymentService {
         String idempotencyKey = request.getIdempotencyKey();
         String requestHash = RequestHashUtil.hash(RequestHashUtil.canonicalize(request));
 
-        // 1. Check Caffeine cache
+        // 1. Check Idempotency cache
         CachedIdempotentRecord cached = idempotencyCache.get(idempotencyKey);
 
         if (cached != null) {
@@ -58,7 +58,7 @@ public class PaymentService {
             );
         }
 
-        // 2. Check PostgreSQL
+        // 2. Check PostgreSQL : DB ultimate source of truth
         Optional<Payment> existing = repository.findByIdempotencyKey(idempotencyKey);
 
         if (existing.isPresent()) {
